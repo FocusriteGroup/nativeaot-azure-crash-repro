@@ -1,0 +1,142 @@
+name: NativeAOT Shared Library Repro
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-22.04]
+        dotnet: ['9.0.x', '10.0.x']
+    runs-on: ${{ matrix.runner }}
+    name: "${{ matrix.runner }} / .NET ${{ matrix.dotnet }}"
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: ${{ matrix.dotnet }}
+
+    - name: Environment info
+      run: |
+        echo "=== OS ==="
+        cat /etc/os-release | grep PRETTY_NAME
+        echo "=== Kernel ==="
+        uname -r
+        echo "=== glibc ==="
+        ldd --version 2>&1 | head -1
+        echo "=== .NET SDK ==="
+        dotnet --version
+        echo "=== .NET runtimes ==="
+        dotnet --list-runtimes
+
+    - name: Build NativeAOT shared library
+      run: |
+        TFM=$(echo "${{ matrix.dotnet }}" | sed 's/\.x//' | sed 's/\(.*\)\..*/net\1.0/')
+        echo "Building with TargetFramework=$TFM"
+        dotnet publish NativeLib/NativeLib.csproj \
+          /p:NativeLib=Shared \
+          /p:TargetFramework=$TFM \
+          -r linux-x64 -c Release
+        SO_PATH=$(find NativeLib -name "NativeLib.so" -path "*/publish/*" | head -1)
+        echo "Built: $(file $SO_PATH) ($(stat -c%s $SO_PATH) bytes)"
+        cp "$SO_PATH" /tmp/NativeLib.so
+
+    - name: Test from C (dlopen)
+      run: |
+        gcc -o /tmp/test TestConsumer/test.c -ldl
+        echo "--- Loading NativeAOT .so from C ---"
+        cd /tmp && ./test ./NativeLib.so
+        echo "EXIT CODE: $?"
+
+    - name: Test from .NET
+      run: |
+        mkdir -p /tmp/dotnet_test && cd /tmp/dotnet_test
+        cat > Program.cs << 'EOF'
+        using System;
+        using System.Runtime.InteropServices;
+        class P {
+            [DllImport("NativeLib")]
+            static extern int Hello();
+            static void Main() {
+                Console.WriteLine($"Runtime: {RuntimeInformation.FrameworkDescription}");
+                Console.WriteLine($"Calling Hello()...");
+                Console.Out.Flush();
+                int r = Hello();
+                Console.WriteLine($"Hello() returned: {r}");
+            }
+        }
+        EOF
+        cat > test.csproj << 'EOF'
+        <Project Sdk="Microsoft.NET.Sdk">
+          <PropertyGroup>
+            <OutputType>Exe</OutputType>
+            <TargetFramework>net8.0</TargetFramework>
+          </PropertyGroup>
+        </Project>
+        EOF
+        dotnet build -c Release 2>&1 | tail -1
+        cp /tmp/NativeLib.so bin/Release/net8.0/
+        cd bin/Release/net8.0
+        LD_LIBRARY_PATH=. dotnet test.dll
+
+    - name: Crash diagnostics
+      if: failure()
+      run: |
+        echo "=== dmesg (segfaults) ==="
+        sudo dmesg | grep -i segfault || echo "No segfaults"
+        echo ""
+        echo "=== readelf .init_array ==="
+        readelf -S /tmp/NativeLib.so | grep -iE "init|fini" || true
+        echo ""
+        echo "=== ldd ==="
+        ldd /tmp/NativeLib.so || true
+
+  test-container:
+    runs-on: ubuntu-24.04
+    name: "Docker container (non-Azure kernel simulation)"
+    container:
+      image: ubuntu:24.04
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        apt-get update && apt-get install -y wget gcc libicu-dev
+
+    - name: Install .NET 9
+      run: |
+        wget -q https://dot.net/v1/dotnet-install.sh -O /tmp/dotnet-install.sh
+        chmod +x /tmp/dotnet-install.sh
+        /tmp/dotnet-install.sh --channel 9.0 --install-dir /usr/share/dotnet
+        ln -sf /usr/share/dotnet/dotnet /usr/bin/dotnet
+
+    - name: Environment info
+      run: |
+        echo "=== Kernel (host, seen from container) ==="
+        uname -r
+        echo "=== glibc ==="
+        ldd --version 2>&1 | head -1
+        echo "=== .NET SDK ==="
+        dotnet --version
+
+    - name: Build NativeAOT shared library
+      run: |
+        dotnet publish NativeLib/NativeLib.csproj \
+          /p:NativeLib=Shared -r linux-x64 -c Release
+        SO_PATH=$(find NativeLib -name "NativeLib.so" -path "*/publish/*" | head -1)
+        echo "Built: $(file $SO_PATH) ($(stat -c%s $SO_PATH) bytes)"
+        cp "$SO_PATH" /tmp/NativeLib.so
+
+    - name: Test from C (dlopen)
+      run: |
+        gcc -o /tmp/test TestConsumer/test.c -ldl
+        echo "--- Loading NativeAOT .so from C (in container) ---"
+        cd /tmp && ./test ./NativeLib.so
+        echo "EXIT CODE: $?"

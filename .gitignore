@@ -1,0 +1,7 @@
+bin/
+obj/
+*.so
+*.dll
+*.dylib
+*.o
+/test
